@@ -175,6 +175,39 @@ def make_valid_video_info(video_info: VideoInfo):
         del video_info[k]
 
 
+def set_listitem_info(item, video_info: VideoInfo, art: Art):
+    """Use the same metadata/ID contract for playback and playlist items."""
+    if video_info:
+        # Validation is for setInfo only; keep IDs in the source metadata.
+        uniqueids = video_info.get('uniqueid') or {}
+        info = dict(video_info)
+        make_valid_video_info(info)
+        item.setInfo('video', info) # type: ignore
+        log("TorrSpy: setInfo mediatype=%s" % info.get('mediatype'))
+
+        ids = {
+            key: str(value) for key, value in uniqueids.items()
+            if value and str(value) != 'None'
+        }
+        if ids:
+            log("TorrSpy: ids=%s" % ids)
+            if info.get('mediatype') == 'episode':
+                item.setProperty('script.simkl.ids', json.dumps(ids))
+                if ids.get('tvdb'):
+                    ids['tvdbshow'] = ids['tvdb']
+            log("TorrSpy: setUniqueIDs=%s" % ids)
+            tag = item.getVideoInfoTag()
+            if hasattr(tag, 'setUniqueIDs'):
+                tag.setUniqueIDs(ids)
+            else:
+                item.setUniqueIDs(ids) # type: ignore
+
+        if info.get('title'):
+            item.setLabel(info['title'])
+    if art:
+        item.setArt(art) # type: ignore
+
+
 def get_info() -> Optional[Tuple[VideoInfo, Art]]:
     from torrserve_stream.engine import Engine
     from vdlib.torrspy.detect import (
@@ -192,6 +225,13 @@ def get_info() -> Optional[Tuple[VideoInfo, Art]]:
 
     if not player.isPlaying():
         return
+
+    playlist = xbmc.PlayList(xbmc.PLAYLIST_VIDEO)
+    if playlist.size() > 1 and is_torrserver_url(player.getPlayingFile()):
+        position = playlist.getposition()
+        if (0 <= position < playlist.size()
+                and playlist[position].getPath() == player.getPlayingFile()):
+            return enrich_playlist(player, playlist)
 
     item = xbmcgui.ListItem()
 
@@ -223,46 +263,7 @@ def get_info() -> Optional[Tuple[VideoInfo, Art]]:
 
     def update_listitem(video_info: VideoInfo, art: Art):
         log("TorrSpy: update_listitem")
-
-        if video_info:
-            uniqueids = video_info.get('uniqueid') or {}
-
-            make_valid_video_info(video_info)
-            item.setInfo('video', video_info) # type: ignore
-
-            log("TorrSpy: setInfo mediatype=%s" % video_info.get('mediatype'))
-
-            if uniqueids:
-                ids = {
-                    key: str(value)
-                    for key, value in uniqueids.items()
-                    if value and str(value) != 'None'
-                }
-
-                log("TorrSpy: ids=%s" % ids)
-
-                if ids:
-                    if video_info.get('mediatype') == 'episode':
-                        item.setProperty(
-                            'script.simkl.ids',
-                            json.dumps(ids)
-                        )
-                        if ids.get('tvdb'):
-                            ids['tvdbshow'] = ids['tvdb']
-
-                    log("TorrSpy: setUniqueIDs=%s" % ids)
-                    tag = item.getVideoInfoTag()
-                    if hasattr(tag, 'setUniqueIDs'):
-                        tag.setUniqueIDs(ids)
-                    else:
-                        item.setUniqueIDs(ids) # type: ignore
-
-            title = video_info.get('title')
-            if title:
-                item.setLabel(title)
-
-        if art: item.setArt(art) # type: ignore
-
+        set_listitem_info(item, video_info, art)
         player.updateInfoTag(item)
 
     log('---TorrSpy---')
@@ -284,6 +285,106 @@ def get_info() -> Optional[Tuple[VideoInfo, Art]]:
     save_art(hash, art)
 
     return video_info, art
+
+
+def enrich_playlist(player=None, playlist=None) -> Optional[Tuple[VideoInfo, Art]]:
+    """Enrich only the current and next TorrServer entries, without reordering."""
+    import xbmc
+    from torrserve_stream.engine import Engine
+    from vdlib.torrspy.detect import (
+        detect_tvshow, extract_filename, extract_season_episode,
+        update_video_info_from_tmdb, update_video_info_episode_from_tmdb,
+    )
+
+    player = player if player is not None else xbmc.Player()
+    playlist = playlist if playlist is not None else xbmc.PlayList(xbmc.PLAYLIST_VIDEO)
+    current = playlist.getposition()
+    size = playlist.size()
+    if not player.isPlayingVideo() or current < 0 or current >= size:
+        return
+    try:
+        current_url = player.getPlayingFile()
+    except RuntimeError:
+        return
+    if not is_torrserver_url(current_url) or playlist[current].getPath() != current_url:
+        return
+
+    log('---TorrSpy: enrich_playlist current={} size={}---'.format(current, size))
+    result = None
+
+    def still_current(pos, url):
+        try:
+            return (player.isPlayingVideo() and player.getPlayingFile() == current_url
+                    and playlist.getposition() == current and playlist.size() == size
+                    and playlist[current].getPath() == current_url
+                    and playlist[pos].getPath() == url)
+        except (RuntimeError, IndexError):
+            return False
+
+    for pos in range(current, min(size, current + 2)):
+        try:
+            item = playlist[pos]
+            url = item.getPath()
+            if not still_current(pos, url):
+                log('Enrich: playback/playlist changed, stopping')
+                return result
+            if not is_torrserver_url(url):
+                continue
+            tag = item.getVideoInfoTag()
+            if (item.getProperty('torrspy.playlist.metadata') == '1'
+                    or tag.getOriginalTitle() or tag.getDbId() > 0):
+                log('Enrich: pos={} already has metadata'.format(pos))
+                continue
+
+            engine = Engine(hash=Engine.extract_hash_from_play_url(url),
+                            **_ts_settings().engine_args)
+            engine._wait_for_data()
+            video_info = dict(get_video_info_from_engine(engine)
+                              or detect_video_info_from_title(engine.title or '')
+                              or detect_video_info_from_filename(extract_filename(url))
+                              or {})
+            art = engine.get_art() or {}
+            season, episode = extract_season_episode(extract_filename(url) or '')
+            is_episode = season is not None and episode is not None
+            if 'imdbnumber' not in video_info or 'director' not in video_info:
+                is_tvshow = (is_episode
+                             or video_info.get('mediatype') in ('tv', 'tvshow', 'season', 'episode')
+                             or detect_tvshow(engine.title or '') or None)
+                update_video_info_from_tmdb(video_info, art, url=url, isTVshow=is_tvshow)
+
+            # Cached TorrServer metadata can describe the show, not this file.
+            if is_episode:
+                tmdb_id = (video_info.get('uniqueid') or {}).get('tmdb')
+                episode_matches = (video_info.get('mediatype') == 'episode'
+                                   and video_info.get('season') == season
+                                   and video_info.get('episode') == episode)
+                if not episode_matches and tmdb_id and str(tmdb_id) != 'None':
+                    video_info['mediatype'] = 'tvshow'
+                    if video_info.get('tvshowtitle'):
+                        video_info['title'] = video_info['tvshowtitle']
+                    update_video_info_episode_from_tmdb(video_info, tmdb_id, url)
+                video_info.update(mediatype='episode', season=season, episode=episode)
+
+            if not still_current(pos, url):
+                log('Enrich: playback/playlist changed after lookup, discarding pos={}'.format(pos))
+                return result
+            if not video_info:
+                continue
+
+            # PlayList[pos] wraps the existing CFileItem (Kodi 19+). Mutating it
+            # preserves queue order, duplicate URLs and unrelated item properties.
+            set_listitem_info(item, video_info, art)
+            item.setProperty('torrspy.playlist.metadata', '1')
+            if pos == current:
+                player.updateInfoTag(item)
+                result = video_info, art
+                save_art(Engine.extract_hash_from_play_url(url), art)
+            log('Enrich: pos={} title={!r} season={} episode={}'.format(
+                pos, video_info.get('title'), video_info.get('season'), video_info.get('episode')))
+        except Exception as e:
+            log('Enrich: pos={} failed: {}'.format(pos, str(e)))
+
+    return result
 
 def detect_video_info_from_filename(filename) -> VideoInfo:
     from vdlib.torrspy.detect import extract_title_date
@@ -784,6 +885,8 @@ def main():
         create_sources()
     elif arg_exists('schedule_add_all_from_torserver', 1):
         schedule_add_all_from_torserver()
+    elif arg_exists('enrich_playlist', 1):
+        enrich_playlist()
     elif arg_exists('seek_saved_pos', 1):
         seek_saved_pos()
     elif arg_exists('test_settings', 1):

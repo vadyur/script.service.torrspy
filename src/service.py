@@ -198,6 +198,13 @@ class MyPlayer(xbmc.Player):
 
         if tag.getOriginalTitle() or tag.getDbId() > 0:
             log('Keep current info')
+            # A pre-enriched external playlist entry already has its metadata;
+            # prepare the next one without resetting the current player's tag.
+            if (tag.getDbId() <= 0 and is_torrserver_url(file)
+                    and xbmc.PlayList(xbmc.PLAYLIST_VIDEO).size() > 1):
+                self.pause_overlay.mark_external(file)
+                RunScript('enrich_playlist')
+                RunScript('seek_saved_pos')
             return
 
         # Видео без информации, запущенное извне: получаем информацию сразу, не дожидаясь цикла сервиса
