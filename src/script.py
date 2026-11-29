@@ -251,7 +251,11 @@ def get_info() -> Optional[Tuple[VideoInfo, Art]]:
                             ids['tvdbshow'] = ids['tvdb']
 
                     log("TorrSpy: setUniqueIDs=%s" % ids)
-                    item.setUniqueIDs(ids) # type: ignore
+                    tag = item.getVideoInfoTag()
+                    if hasattr(tag, 'setUniqueIDs'):
+                        tag.setUniqueIDs(ids)
+                    else:
+                        item.setUniqueIDs(ids) # type: ignore
 
             title = video_info.get('title')
             if title:
