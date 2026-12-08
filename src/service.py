@@ -172,6 +172,8 @@ class MyPlayer(xbmc.Player):
 
     def onPlayBackStarted(self) -> None:
         log('MyPlayer.onPlayBackStarted')
+        # new playback session: the same URL (replaying an episode) must be processed again
+        self.av_started_for = None
 
     def onAVStarted(self) -> None:
         from torrserve_stream.engine import Engine
@@ -245,6 +247,7 @@ class MyPlayer(xbmc.Player):
 
     def onPlayBackError(self) -> None:
         log('MyPlayer.onPlayBackError')
+        self.av_started_for = None
         self.hide_pause_overlay('onPlayBackError')
 
     def onPlayBackSeek(self, time: float, seekOffset: float) -> None:
@@ -254,6 +257,7 @@ class MyPlayer(xbmc.Player):
         log('MyPlayer.onPlayBackSpeedChanged speed={}'.format(speed))
 
     def end_playback(self) -> None:
+        self.av_started_for = None
         self.hide_pause_overlay('end_playback')
         RunScript('end_playback', self.video_info.dumps())
         self.video_info.reset()
